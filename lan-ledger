@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""LAN Ledger: offline DHCPv4 lease inventory and explicit baseline comparison."""
+import argparse
+import csv
+from datetime import datetime, timezone
+import html
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import time
+
+VERSION = "0.1.0"
+MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\Z", re.I)
+TOKEN = re.compile(r'#([^\n]*)|"(?:\\.|[^"\\])*"|[{};]|[^\s{};"#]+')
+
+
+def canonical_mac(value):
+    if not MAC.fullmatch(value):
+        raise ValueError("expected colon-separated six-byte DHCPv4 MAC")
+    return value.lower()
+
+
+def ipv4(value):
+    return str(ipaddress.IPv4Address(value))
+
+
+def integer(value, label):
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"invalid {label}") from None
+    if result < 0:
+        raise ValueError(f"negative {label}")
+    return result
+
+
+def hostname(value):
+    # Strings remain data. Untrusted controls are escaped in JSON/text or HTML.
+    return "" if value in ("", "*", None) else str(value)
+
+
+def dnsmasq_records(stream, now):
+    records = {}
+    for n, line in enumerate(stream, 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        fields = line.split()
+        if len(fields) != 5:
+            raise ValueError(f"dnsmasq line {n}: expected five-field DHCPv4 record (IPv6 unsupported)")
+        expiry, mac, ip, name, _client_id = fields
+        expires = integer(expiry, f"dnsmasq line {n} expiry")
+        addr, mac = ipv4(ip), canonical_mac(mac)
+        records[addr] = (mac, addr, hostname(name)) if expires == 0 or expires > now else None
+    return [r for r in records.values() if r]
+
+
+def isc_tokens(stream):
+    # ISC comments and quoted strings can contain braces, so tokenize rather than
+    # parsing blocks with a regular expression. Retain unknown statements as tokens.
+    source = stream.read()
+    position = 0
+    for match in TOKEN.finditer(source):
+        if source[position:match.start()].strip():
+            raise ValueError("invalid ISC lease token or unterminated quoted string")
+        position = match.end()
+        if match.group(1) is None:
+            yield match.group(0)
+    if source[position:].strip():
+        raise ValueError("invalid or incomplete ISC lease syntax")
+
+
+def unquote(token):
+    if token.startswith('"') and token.endswith('"'):
+        # ISC may use escaped quotes/backslashes; keep all remaining text literal.
+        return re.sub(r'\\(.)', r'\1', token[1:-1])
+    return token
+
+
+def isc_end(tokens):
+    if tokens == ["never"]:
+        return None
+    if len(tokens) == 2 and tokens[0] == "epoch":
+        return integer(tokens[1], "ISC lease expiry")
+    if len(tokens) != 3 or tokens[0] not in "0123456" or len(tokens[0]) != 1:
+        raise ValueError("unsupported ISC ends format")
+    try:
+        date = datetime.strptime(" ".join(tokens[1:]), "%Y/%m/%d %H:%M:%S")
+    except ValueError:
+        raise ValueError("invalid ISC lease expiry") from None
+    return int(date.replace(tzinfo=timezone.utc).timestamp())
+
+
+def isc_records(stream, now):
+    # Only top-level DHCPv4 lease blocks. ISC appends revisions; last block for
+    # an address wins, including release/abandon/expiry records.
+    tokens = list(isc_tokens(stream))
+    records = {}
+    i = 0
+    while i < len(tokens):
+        start = i
+        while i < len(tokens) and tokens[i] not in (";", "{", "}"):
+            i += 1
+        if i == len(tokens) or tokens[i] == "}":
+            raise ValueError("incomplete ISC top-level declaration")
+        header = tokens[start:i]
+        if tokens[i] == ";":
+            i += 1
+            continue
+        i += 1
+        depth = 1
+        body_start = i
+        while i < len(tokens) and depth:
+            if tokens[i] == "{":
+                depth += 1
+            elif tokens[i] == "}":
+                depth -= 1
+            i += 1
+        if depth:
+            raise ValueError("incomplete ISC block")
+        if not header or header[0] != "lease":
+            continue
+        if len(header) != 2:
+            raise ValueError("invalid ISC DHCPv4 lease header")
+        address = ipv4(header[1])
+        statements = []
+        depth, current = 0, []
+        for token in tokens[body_start:i-1]:
+            if token == "{":
+                depth += 1
+                current = []
+            elif token == "}":
+                depth -= 1
+                current = []
+            elif not depth and token == ";":
+                statements.append(current)
+                current = []
+            elif not depth:
+                current.append(token)
+        if current:
+            raise ValueError("unterminated ISC lease statement")
+        attrs = {}
+        for stmt in statements:
+            if not stmt:
+                continue
+            if stmt[:2] == ["binding", "state"] and len(stmt) == 3:
+                attrs["state"] = stmt[2]
+            elif stmt[:2] == ["hardware", "ethernet"] and len(stmt) == 3:
+                attrs["mac"] = stmt[2]
+            elif stmt[0] == "ends":
+                attrs["ends"] = stmt[1:]
+            elif stmt[0] == "client-hostname" and len(stmt) == 2:
+                attrs["host"] = unquote(stmt[1])
+        if "state" not in attrs:
+            raise ValueError("ISC lease missing binding state")
+        records[address] = None
+        if attrs["state"] != "active":
+            continue
+        if not {"ends", "mac"} <= attrs.keys():
+            raise ValueError("active ISC lease missing ends or hardware ethernet")
+        expiry = isc_end(attrs["ends"])
+        if expiry is None or expiry > now:
+            records[address] = (canonical_mac(attrs["mac"]), address, hostname(attrs.get("host")))
+    return [r for r in records.values() if r]
+
+
+def kea_records(stream, now):
+    rows = csv.DictReader(stream, strict=True)
+    required = {"address", "hwaddr", "valid_lifetime", "expire", "hostname", "state"}
+    if not rows.fieldnames or len(set(rows.fieldnames)) != len(rows.fieldnames) or not required <= set(rows.fieldnames):
+        raise ValueError("Kea DHCPv4 CSV missing required unique header columns")
+    records = {}
+    for row in rows:
+        if None in row or any(v is None for v in row.values()):
+            raise ValueError(f"Kea CSV line {rows.line_num}: truncated or extra fields")
+        addr = ipv4(row["address"])
+        lifetime = integer(row["valid_lifetime"], "Kea valid_lifetime")
+        expiry = integer(row["expire"], "Kea expire")
+        state = integer(row["state"], "Kea state")
+        # Records with zero lifetime are deletes. Last row for address wins.
+        records[addr] = None
+        if state == 0 and lifetime > 0 and expiry > now:
+            records[addr] = (canonical_mac(row["hwaddr"]), addr, hostname(row["hostname"]))
+    return [r for r in records.values() if r]
+
+
+def inventory(stream, fmt, now):
+    parser = {"dnsmasq": dnsmasq_records, "isc": isc_records, "kea": kea_records}[fmt]
+    result = {}
+    for mac, ip, host in parser(stream, now):
+        device = result.setdefault(mac, {"ips": set(), "hostnames": set()})
+        device["ips"].add(ip)
+        if host:
+            device["hostnames"].add(host)
+    return {mac: {"ips": sorted(d["ips"]), "hostnames": sorted(d["hostnames"])}
+            for mac, d in sorted(result.items())}
+
+
+def compare(baseline, observed):
+    new, changed, missing, unchanged = {}, {}, {}, {}
+    for mac, device in observed.items():
+        if mac not in baseline:
+            new[mac] = device
+        elif device != baseline[mac]:
+            changed[mac] = {"before": baseline[mac], "after": device}
+        else:
+            unchanged[mac] = device
+    for mac, device in baseline.items():
+        if mac not in observed:
+            missing[mac] = device
+    return {"new": new, "changed": changed, "missing": missing, "unchanged": unchanged,
+            "alert": bool(new or changed)}
+
+
+def validate_state(path):
+    # Unix private state; refuse links, non-regular files, wrong ownership/mode.
+    details = os.lstat(path)
+    if not stat.S_ISREG(details.st_mode) or details.st_uid != os.getuid() or stat.S_IMODE(details.st_mode) != 0o600:
+        raise ValueError("baseline must be a regular user-owned file with mode 0600")
+
+
+def check_parent(path):
+    details = os.stat(path.parent)
+    if details.st_uid != os.getuid() or not stat.S_ISDIR(details.st_mode) or details.st_mode & 0o022:
+        raise ValueError("baseline directory must be user-owned and not group/world writable")
+
+
+def read_state(path):
+    check_parent(path)
+    validate_state(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        details = os.fstat(stream.fileno())
+        if details.st_uid != os.getuid() or stat.S_IMODE(details.st_mode) != 0o600 or not stat.S_ISREG(details.st_mode):
+            raise ValueError("baseline changed during open")
+        state = json.load(stream)
+    if not isinstance(state, dict) or state.get("schema") != 1 or not isinstance(state.get("devices"), dict):
+        raise ValueError("unsupported or invalid baseline schema")
+    devices = state["devices"]
+    for mac, device in devices.items():
+        if canonical_mac(mac) != mac or not isinstance(device, dict) or set(device) != {"ips", "hostnames"}:
+            raise ValueError("invalid baseline device")
+        for key in ("ips", "hostnames"):
+            vals = device[key]
+            if not isinstance(vals, list) or any(not isinstance(v, str) for v in vals) or vals != sorted(set(vals)):
+                raise ValueError("invalid baseline attributes")
+        if any(ipv4(ip) != ip for ip in device["ips"]):
+            raise ValueError("invalid baseline IP")
+    return devices
+
+
+def write_state(path, devices, create):
+    check_parent(path)
+    payload = json.dumps({"schema": 1, "devices": devices}, indent=2, sort_keys=True) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=".lan-ledger-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if create:
+            # Atomic no-clobber create. If baseline appeared concurrently, fail.
+            os.link(tmp, path)
+        else:
+            validate_state(path)
+            os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def same_input(source, state):
+    if source.resolve() == state.resolve() or (state.exists() and os.path.samefile(source, state)):
+        raise ValueError("source lease file and baseline must be different files")
+
+
+def render(report, style):
+    if style == "json":
+        return json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True)
+    if style == "html":
+        # Fully offline standalone document; no script or remote assets.
+        sections = []
+        for label in ("new", "changed", "missing", "unchanged"):
+            rows = []
+            for mac, device in report[label].items():
+                rows.append("<tr><td>" + html.escape(mac) + "</td><td><pre>" +
+                            html.escape(json.dumps(device, ensure_ascii=True, sort_keys=True, indent=2)) +
+                            "</pre></td></tr>")
+            sections.append(f"<section><h2>{label.title()} ({len(rows)})</h2>" +
+                            ('<table><thead><tr><th>MAC</th><th>Lease attributes</th></tr></thead><tbody>' +
+                             "".join(rows) + "</tbody></table>" if rows else "<p>None.</p>") + "</section>")
+        summary = "Attention: unfamiliar or changed devices" if report["alert"] else "No new or changed devices"
+        return ("<!doctype html>\n<html lang='en'><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+                "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+                "<title>LAN Ledger report</title><style>"
+                "body{font:16px system-ui;max-width:900px;margin:2rem auto;padding:0 1rem;color:#203040;background:#f4f6f8}"
+                "section{background:white;padding:1rem;margin:1rem 0;border-radius:8px}table{width:100%;border-collapse:collapse}"
+                "td,th{text-align:left;padding:.5rem;border-bottom:1px solid #ddd;vertical-align:top}pre{white-space:pre-wrap;overflow-wrap:anywhere}"
+                "</style><h1>LAN Ledger</h1><p>" + summary +
+                "</p><p>Private report: contains local MAC and IP addresses. Lease records are not proof of identity.</p>" +
+                "".join(sections) + "</html>")
+    lines = ["ALERT: unfamiliar or changed devices" if report["alert"] else "No new or changed devices"]
+    for label in ("new", "changed", "missing", "unchanged"):
+        lines.append(f"\n{label.upper()} ({len(report[label])})")
+        for mac, device in report[label].items():
+            lines.append(f"  {mac}  {json.dumps(device, ensure_ascii=True, sort_keys=True)}")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=VERSION)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action, helptext in (("init", "explicitly create initial baseline"), ("check", "compare without writing baseline"),
+                             ("accept", "explicitly accept current devices and changes")):
+        p = sub.add_parser(action, help=helptext)
+        p.add_argument("--source", type=Path, required=True, help="user-provided local lease file")
+        p.add_argument("--format", dest="fmt", choices=["dnsmasq", "isc", "kea"], required=True)
+        p.add_argument("--state", type=Path, required=True, help="private baseline JSON path")
+        p.add_argument("--as-of", type=int, help="snapshot Unix time; default current clock")
+        p.add_argument("--report", choices=["text", "json", "html"], default="text")
+    args = parser.parse_args(argv)
+    try:
+        now = int(time.time()) if args.as_of is None else integer(args.as_of, "snapshot time")
+        same_input(args.source, args.state)
+        with args.source.open(encoding="utf-8", newline="") as stream:
+            seen = inventory(stream, args.fmt, now)
+        if args.action == "init":
+            if not seen:
+                raise ValueError("no active DHCPv4 records; refusing empty initial baseline")
+            write_state(args.state, seen, create=True)
+            report = compare(seen, seen)
+        else:
+            known = read_state(args.state)
+            report = compare(known, seen)
+            if args.action == "accept":
+                write_state(args.state, known | seen, create=False)
+        print(render(report, args.report))
+        return 1 if args.action == "check" and report["alert"] else 0
+    except (OSError, ValueError, csv.Error, UnicodeError) as exc:
+        # repr escapes unexpected terminals/filenames; never print raw lease rows.
+        print(f"LAN Ledger error: {str(exc)!r}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
