@@ -4,7 +4,7 @@ A small, offline DHCP lease inventory. Compare current leases from a router you 
 
 ## Requirements
 
-* Linux or another POSIX system with Python 3.9+ (standard library only).
+* Linux or another POSIX system with Python 3.11+ (standard library only).
 * A **local copy or export** of the DHCPv4 lease file from your own router. Read permission is enough; the tool never changes the lease file.
 * A private state directory owned by your account. No root installation or background service is required.
 
